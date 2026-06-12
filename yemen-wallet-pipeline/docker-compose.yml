@@ -1,0 +1,146 @@
+networks:
+  itvdelabnw:
+    external: true
+
+services:
+
+  # ─ ClickHouse 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.4
+    container_name: wallet_clickhouse
+    hostname: clickhouse
+    restart: unless-stopped
+    ports:
+      - "8123:8123"
+      - "9900:9000"
+    environment:
+      CLICKHOUSE_DB:       wallet_analytics
+      CLICKHOUSE_USER:     default
+      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+      - ./storage/clickhouse/star_schema.sql:/docker-entrypoint-initdb.d/01_star_schema.sql
+    networks:
+      - itvdelabnw
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # Airflow 
+  airflow:
+    image: apache/airflow:2.9.1-python3.11
+    container_name: wallet_airflow
+    hostname: airflow
+    restart: unless-stopped
+    ports:
+      - "8082:8080"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR:                    LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN:        postgresql+psycopg2://itversity:itversity@cluster_util_db:5432/itversity
+      AIRFLOW__CORE__FERNET_KEY:                  "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0jJFmvs="
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__LOAD_EXAMPLES:               "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG:          "true"
+      AIRFLOW__WEBSERVER__SECRET_KEY:             "wallet-secret-key-2026"
+      CLICKHOUSE_HOST:                            clickhouse
+      CLICKHOUSE_PORT:                            "8123"
+      CLICKHOUSE_DB:                              wallet_analytics
+      CLICKHOUSE_USER:                            default
+      CLICKHOUSE_PASSWORD:                        ""
+      POSTGRES_HOST:                              cluster_util_db
+      POSTGRES_PORT:                              "5432"
+      POSTGRES_DB:                                wallet_db
+      POSTGRES_USER:                              itversity
+      POSTGRES_PASSWORD:                          itversity
+      KAFKA_BROKERS:                              kafka1:19092,kafka2:19093,kafka3:19094
+    volumes:
+      - ./orchestration/dags:/opt/airflow/dags
+      - ./processing:/opt/airflow/processing
+      - ./storage:/opt/airflow/storage
+      - ./data:/opt/airflow/data
+      - airflow_logs:/opt/airflow/logs
+    networks:
+      - itvdelabnw
+    command: >
+      bash -c "
+        pip install clickhouse-connect loguru pandas pyarrow psycopg2-binary kafka-python pyspark --quiet &&
+        airflow db migrate &&
+        airflow users create
+          --username admin --password admin
+          --firstname Ahmed --lastname Admin
+          --role Admin --email admin@wallet.ye 2>/dev/null || true &&
+        airflow webserver &
+        airflow scheduler
+      "
+
+  # FastAPI 
+  fastapi:
+    image: python:3.11-slim
+    container_name: wallet_api
+    hostname: fastapi
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_HOST:     clickhouse
+      CLICKHOUSE_PORT:     "8123"
+      CLICKHOUSE_DB:       wallet_analytics
+      CLICKHOUSE_USER:     default
+      CLICKHOUSE_PASSWORD: ""
+    volumes:
+      - ./api:/app/api
+    working_dir: /app
+    networks:
+      - itvdelabnw
+    entrypoint: >
+      bash -c "
+        pip install fastapi uvicorn clickhouse-connect python-dotenv --quiet &&
+        uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+      "
+
+  # Metabase 
+  metabase:
+    image: metabase/metabase:v0.61.3.x
+    container_name: wallet_metabase
+    hostname: metabase
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      # MB_DB_TYPE:   postgres
+      # MB_DB_DBNAME: itversity
+      # MB_DB_PORT:   5432
+      # MB_DB_USER:   itversity
+      # MB_DB_PASS:   itversity
+      # MB_DB_HOST:   cluster_util_db
+      JAVA_TIMEZONE: Asia/Aden
+    volumes:
+      - metabase_data:/metabase-data
+      - metabase_plugins:/plugins
+    networks:
+      - itvdelabnw
+
+volumes:
+  clickhouse_data:
+  clickhouse_logs:
+  airflow_logs:
+  metabase_data:
+  metabase_plugins:
